@@ -18,7 +18,6 @@ except ImportError:
     PILLOW_AVAILABLE = False
 
 # Configuration
-TARGET_DIR = r"\\192.168.0.45\mhpnas\BU\Morten\xtra to trash\temp\done\old\S\_then\all"
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.heic'}
 VIDEO_EXTS = {'.mp4', '.mov'}
 SIDECAR_EXTS = {'.xmp', '.aae'}
@@ -121,44 +120,152 @@ def get_sidecar_date(media_file_path):
                 continue
     return None
 
-def main():
-    results = []
+TIMESTAMP_PREFIX = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}_\d{2}_\d{2} ')
 
-    for root, dirs, files in os.walk(TARGET_DIR):
+
+def without_timestamp(filename):
+    """Keep a second run from adding another timestamp to an already renamed file."""
+    return TIMESTAMP_PREFIX.sub('', filename, count=1)
+
+
+def build_plan(directory):
+    """Return sorted preview rows, proposed renames, and unmatched sidecars."""
+    groups = {}
+    orphan_sidecars = []
+    for root, dirs, files in os.walk(directory):
+        media_by_stem = {}
+        sidecars = []
         for filename in files:
             ext = os.path.splitext(filename)[1].lower()
+            path = Path(root) / filename
+            if ext in SIDECAR_EXTS:
+                sidecars.append(path)
+                continue
             if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
                 continue
-            
-            file_path = os.path.join(root, filename)
+
             dates = {}
-
-            # 1 & 2: OS Dates
-            dates.update(get_os_dates(file_path))
-
-            # 3: EXIF (Images only)
+            dates.update(get_os_dates(path))
             if ext in IMAGE_EXTS:
-                exif_d = get_exif_date(file_path)
+                exif_d = get_exif_date(path)
                 if exif_d:
                     dates["EXIF Date"] = exif_d
-
-            # 4: Sidecar
-            sidecar_d = get_sidecar_date(file_path)
+            sidecar_d = get_sidecar_date(path)
             if sidecar_d:
                 dates["Sidecar Date"] = sidecar_d
+            source = min(dates, key=dates.get)
+            key = without_timestamp(path.stem).casefold()
+            group = media_by_stem.setdefault(key, {"media": [], "sidecars": [], "dates": []})
+            group["media"].append(path)
+            group["dates"].append((dates[source], source))
 
-            if dates:
-                oldest_source = min(dates, key=dates.get)
-                oldest_date = dates[oldest_source]
+        for sidecar in sidecars:
+            key = without_timestamp(sidecar.stem).casefold()
+            # Apple edit sidecars often append O to the matching media stem.
+            if key not in media_by_stem and sidecar.suffix.lower() == '.aae' and key.endswith('o'):
+                key = key[:-1]
+            # Other Apple exports put the O after IMG_ instead (IMG_O1234.aae).
+            if key not in media_by_stem and sidecar.suffix.lower() == '.aae' and key.startswith('img_o'):
+                key = 'img_' + key[5:]
+            # Numbered copies of a sidecar can accompany the unnumbered media.
+            if key not in media_by_stem:
+                base = re.sub(r' \(\d+\)$', '', key)
+                if base in media_by_stem:
+                    key = base
+            if key in media_by_stem:
+                media_by_stem[key]["sidecars"].append(sidecar)
+            else:
+                orphan_sidecars.append(sidecar)
+        for key, group in media_by_stem.items():
+            groups[(root, key)] = group
 
-                suggested_name = f"{oldest_date:%Y-%m-%d %H_%M_%S} {filename}"
-                results.append((oldest_date, filename, oldest_source, suggested_name))
+    rows = []
+    renames = []
+    for group in groups.values():
+        # One timestamp for a shared stem keeps JPG/MOV/sidecar names together.
+        date, source = min(group["dates"], key=lambda item: item[0])
+        prefix = f"{date:%Y-%m-%d %H_%M_%S} "
+        for path in group["media"] + group["sidecars"]:
+            destination = path.with_name(prefix + without_timestamp(path.name))
+            rows.append((date, path, source if path in group["media"] else "Sidecar", destination.name))
+            if destination != path:
+                renames.append((path, destination))
 
-    results.sort(key=lambda row: (row[0], row[1].casefold()))
-    print(f"{'Filename':<60} | {'Date':<19} | {'Source':<17} | Suggested filename")
+    rows.sort(key=lambda row: (row[0], str(row[1]).casefold()))
+    return rows, renames, orphan_sidecars
+
+
+def validate_plan(renames):
+    """Reject duplicate or occupied destinations before changing any files."""
+    seen = set()
+    errors = []
+    for source, destination in renames:
+        key = str(destination).casefold()
+        if key in seen:
+            errors.append(f"Duplicate destination: {destination}")
+        seen.add(key)
+        if len(destination.name) > 255:
+            errors.append(f"Filename too long: {destination}")
+        if destination.exists():
+            errors.append(f"Destination already exists: {destination}")
+        if not source.is_file():
+            errors.append(f"Source missing: {source}")
+    return errors
+
+
+def execute_plan(renames):
+    completed = []
+    try:
+        for source, destination in renames:
+            if destination.exists():
+                raise FileExistsError(destination)
+            source.rename(destination)
+            completed.append((source, destination))
+    except OSError:
+        for source, destination in reversed(completed):
+            destination.rename(source)
+        raise
+
+
+def main():
+    if len(sys.argv) > 1:
+        target_dir = sys.argv[1]
+    else:
+        print("Usage: python date_analyzer.py <directory>")
+        sys.exit(1)
+
+    rows, renames, orphans = build_plan(target_dir)
+    print(f"{'File':<60} | {'Date':<19} | {'Source':<17} | New filename")
     print("-" * 120)
-    for date, filename, source, suggested_name in results:
-        print(f"{filename:<60} | {date:%Y-%m-%d %H:%M:%S} | {source:<17} | {suggested_name}")
+    for date, path, source, new_name in rows:
+        try:
+            relative = path.relative_to(target_dir)
+        except ValueError:
+            relative = path
+        print(f"{str(relative):<60} | {date:%Y-%m-%d %H:%M:%S} | {source:<17} | {new_name}")
+    for path in sorted(orphans, key=lambda p: str(p).casefold()):
+        try:
+            relative = path.relative_to(target_dir)
+        except ValueError:
+            relative = path
+        print(f"{str(relative):<60} | {'':19} | {'Unmatched sidecar':<17} | (unchanged)")
+
+    errors = validate_plan(renames)
+    if errors:
+        print("\nRenaming blocked:")
+        for error in errors:
+            print(error)
+        return
+    print(f"\n{len(renames)} files to rename; {len(orphans)} unmatched sidecars left unchanged.")
+    if input("Rename these files? Type yes to confirm: ").strip().lower() != 'yes':
+        print("No files renamed.")
+        return
+    try:
+        execute_plan(renames)
+    except OSError as error:
+        print(f"Renaming failed: {error}")
+        return
+    print(f"Renamed {len(renames)} files.")
 
 if __name__ == "__main__":
     main()
