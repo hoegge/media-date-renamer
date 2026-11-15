@@ -74,6 +74,16 @@ Rename these files? Type yes to confirm:
 
 Type `yes` to apply the renames. Anything else leaves the files unchanged.
 
+## Cleaning up orphaned sidecars
+
+`clean_sidecar.py` finds `.xmp` / `.aae` sidecar files that have no matching image or video in the same folder. It uses the same matching rules as `date_analyzer.py`.
+
+```bash
+python clean_sidecar.py "C:\path\to\photos"
+```
+
+It lists the orphaned sidecars and asks for confirmation. If you type `yes`, it moves them into an `orphaned_sidecars` folder under the target directory. The original subfolder structure is kept inside that folder, so files with the same name from different folders don't collide. Running it again skips the `orphaned_sidecars` folder.
+
 ## How the naming works
 
 Files are renamed using a single timestamp shared across a stem group:
