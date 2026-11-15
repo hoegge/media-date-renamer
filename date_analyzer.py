@@ -128,6 +128,29 @@ def without_timestamp(filename):
     return TIMESTAMP_PREFIX.sub('', filename, count=1)
 
 
+def media_key(path):
+    """Stem used to group media and sidecars, ignoring case and our timestamp prefix."""
+    return without_timestamp(Path(path).stem).casefold()
+
+
+def sidecar_media_key(sidecar, media_keys):
+    """Return the media key a sidecar belongs to (may not be in media_keys if unmatched)."""
+    key = media_key(sidecar)
+    is_aae = Path(sidecar).suffix.lower() == '.aae'
+    # Apple edit sidecars often append O to the matching media stem.
+    if key not in media_keys and is_aae and key.endswith('o'):
+        key = key[:-1]
+    # Other Apple exports put the O after IMG_ instead (IMG_O1234.aae).
+    if key not in media_keys and is_aae and key.startswith('img_o'):
+        key = 'img_' + key[5:]
+    # Numbered copies of a sidecar can accompany the unnumbered media.
+    if key not in media_keys:
+        base = re.sub(r' \(\d+\)$', '', key)
+        if base in media_keys:
+            key = base
+    return key
+
+
 def build_plan(directory):
     """Return sorted preview rows, proposed renames, and unmatched sidecars."""
     groups = {}
@@ -154,24 +177,13 @@ def build_plan(directory):
             if sidecar_d:
                 dates["Sidecar Date"] = sidecar_d
             source = min(dates, key=dates.get)
-            key = without_timestamp(path.stem).casefold()
+            key = media_key(path)
             group = media_by_stem.setdefault(key, {"media": [], "sidecars": [], "dates": []})
             group["media"].append(path)
             group["dates"].append((dates[source], source))
 
         for sidecar in sidecars:
-            key = without_timestamp(sidecar.stem).casefold()
-            # Apple edit sidecars often append O to the matching media stem.
-            if key not in media_by_stem and sidecar.suffix.lower() == '.aae' and key.endswith('o'):
-                key = key[:-1]
-            # Other Apple exports put the O after IMG_ instead (IMG_O1234.aae).
-            if key not in media_by_stem and sidecar.suffix.lower() == '.aae' and key.startswith('img_o'):
-                key = 'img_' + key[5:]
-            # Numbered copies of a sidecar can accompany the unnumbered media.
-            if key not in media_by_stem:
-                base = re.sub(r' \(\d+\)$', '', key)
-                if base in media_by_stem:
-                    key = base
+            key = sidecar_media_key(sidecar, media_by_stem)
             if key in media_by_stem:
                 media_by_stem[key]["sidecars"].append(sidecar)
             else:
@@ -233,7 +245,7 @@ def main():
     else:
         print("Usage: python date_analyzer.py <directory>")
         sys.exit(1)
-
+    print("Target dir: "+target_dir)
     rows, renames, orphans = build_plan(target_dir)
     print(f"{'File':<60} | {'Date':<19} | {'Source':<17} | New filename")
     print("-" * 120)
