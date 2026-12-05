@@ -23,7 +23,7 @@ except ImportError:
     PILLOW_AVAILABLE = False
 
 # Configuration
-IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.heic'}
+IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.heic'}
 VIDEO_EXTS = {'.mp4', '.mov'}
 SIDECAR_EXTS = {'.xmp', '.aae'}
 

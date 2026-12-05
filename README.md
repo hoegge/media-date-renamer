@@ -5,7 +5,7 @@ A small Python command-line utility that helps organize photo and video files by
 It walks through a folder tree and uses the earliest date it finds for each file in:
 
 - operating-system file dates
-- EXIF metadata for JPG/PNG images
+- EXIF metadata for JPG/PNG/TIFF images
 - the embedded recording date ("Media created") in MP4/MOV videos
 - matching Apple sidecar files such as `.xmp` and `.aae`
 
@@ -18,7 +18,7 @@ If you have a folder full of media files that were copied from different devices
 ## Features
 
 - Scans nested directories recursively
-- Identifies media files with `.jpg`, `.jpeg`, `.png`, `.heic`, `.mp4`, and `.mov`
+- Identifies media files with `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, `.heic`, `.mp4`, and `.mov`
 - Detects date metadata from EXIF, MP4/MOV metadata, and sidecar files
 - Groups related files by stem name so media + sidecars stay together
 - Prints a rename preview before any changes happen
