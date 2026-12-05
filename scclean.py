@@ -1,14 +1,14 @@
 """Find sidecar files (.xmp, .aae) with no matching image/video and move them
 to an "orphaned_sidecars" subfolder of the target directory after confirmation.
 
-Matching uses the same rules as date_analyzer.py, so a sidecar that
-date_analyzer would rename along with its media is never treated as orphaned.
+Matching uses the same rules as mdr.py, so a sidecar that
+mdr would rename along with its media is never treated as orphaned.
 """
 import os
 import sys
 from pathlib import Path
 
-from date_analyzer import (
+from mdr import (
     IMAGE_EXTS,
     VIDEO_EXTS,
     SIDECAR_EXTS,
@@ -81,7 +81,7 @@ def execute_moves(moves):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python clean_sidecar.py <directory>")
+        print("Usage: python scclean.py <directory>")
         sys.exit(1)
     target_dir = Path(sys.argv[1])
     if not target_dir.is_dir():

@@ -1,4 +1,4 @@
-# Date Tool
+# MDR — Media Date Renamer
 
 A small Python command-line utility that helps organize photo and video files by their real capture date.
 
@@ -6,6 +6,7 @@ It walks through a folder tree, looks for the earliest reliable timestamp from:
 
 - operating-system file dates
 - EXIF metadata for JPG/PNG images
+- the embedded recording date ("Media created") in MP4/MOV videos
 - matching Apple sidecar files such as `.xmp` and `.aae`
 - filename patterns used by some camera exports
 
@@ -19,7 +20,7 @@ If you have a folder full of media files that were copied from different devices
 
 - Scans nested directories recursively
 - Identifies media files with `.jpg`, `.jpeg`, `.png`, `.heic`, `.mp4`, and `.mov`
-- Detects date metadata from EXIF and sidecar files
+- Detects date metadata from EXIF, MP4/MOV metadata, and sidecar files
 - Groups related files by stem name so media + sidecars stay together
 - Prints a rename preview before any changes happen
 - Validates potential collisions before renaming
@@ -55,16 +56,16 @@ uv sync
 Run the script against the directory you want to clean up:
 
 ```bash
-python date_analyzer.py "C:\path\to\photos"
+python mdr.py "C:\path\to\photos"
 ```
 
 Example:
 
 ```bash
-python date_analyzer.py "D:\Family\Vacations"
+python mdr.py "D:\Family\Vacations"
 ```
 
-The tool will print a table showing each file, the date it found, the source used (`Creation Date`, `Modification Date`, `EXIF Date`, `Sidecar Date`, etc.), and the proposed new filename.
+The tool will print a table showing each file, the date it found, the source used (`Creation Date`, `Modification Date`, `EXIF Date`, `Media Created`, `Sidecar Date`, etc.), and the proposed new filename.
 
 Then it will ask:
 
@@ -76,10 +77,10 @@ Type `yes` to apply the renames. Anything else leaves the files unchanged.
 
 ## Cleaning up orphaned sidecars
 
-`clean_sidecar.py` finds `.xmp` / `.aae` sidecar files that have no matching image or video in the same folder. It uses the same matching rules as `date_analyzer.py`.
+`scclean.py` finds `.xmp` / `.aae` sidecar files that have no matching image or video in the same folder. It uses the same matching rules as `mdr.py`.
 
 ```bash
-python clean_sidecar.py "C:\path\to\photos"
+python scclean.py "C:\path\to\photos"
 ```
 
 It lists the orphaned sidecars and asks for confirmation. If you type `yes`, it moves them into an `orphaned_sidecars` folder under the target directory. The original subfolder structure is kept inside that folder, so files with the same name from different folders don't collide. Running it again skips the `orphaned_sidecars` folder.
@@ -98,6 +99,7 @@ This keeps matching media and sidecar files together and makes ordering in file 
 ## Notes
 
 - The tool previews instead of making changes automatically.
+- For videos, Apple's `com.apple.quicktime.creationdate` (local time at recording, written by iPhones) is preferred. Otherwise the standard MP4/MOV creation time is used. That value is stored in UTC and converted to this computer's time zone, so videos recorded in another time zone are shown in local time here. Some cameras write local time into that UTC field, which shifts the date by the time zone offset.
 - Duplicate or occupied destination names are blocked before renaming.
 - Unmatched sidecar files are reported separately and left unchanged.
 - This is intended for organizing media collections, not for editing original metadata.

@@ -1,6 +1,8 @@
+import io
 import os
 import re
 import datetime
+import struct
 import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -38,7 +40,9 @@ def parse_date(date_str):
     
     # Clean string (remove offsets like +02:00)
     date_str = re.sub(r'Z$|([+-]\d{2}:?\d{2})$', '', date_str.strip())
-    
+    # Drop fractional seconds so the time is kept instead of falling back to date-only
+    date_str = re.sub(r'(\d{2}:\d{2}:\d{2})\.\d+$', r'\1', date_str)
+
     for fmt in formats:
         try:
             return datetime.datetime.strptime(date_str, fmt)
@@ -91,6 +95,106 @@ def get_exif_date(file_path):
     except Exception:
         pass
     return None
+
+QUICKTIME_EPOCH = datetime.datetime(1904, 1, 1, tzinfo=datetime.timezone.utc)
+APPLE_CREATION_KEY = 'com.apple.quicktime.creationdate'
+
+
+def iter_boxes(f, start, end):
+    """Yield (type, payload_start, box_end) for MP4/QuickTime boxes in f[start:end]."""
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        header = f.read(8)
+        if len(header) < 8:
+            return
+        size, box_type = struct.unpack('>I4s', header)
+        payload = pos + 8
+        if size == 1:  # 64-bit size follows the type
+            large = f.read(8)
+            if len(large) < 8:
+                return
+            size = struct.unpack('>Q', large)[0]
+            payload += 8
+        elif size == 0:  # box runs to the end of its container
+            size = end - pos
+        if size < payload - pos or pos + size > end:
+            return  # malformed
+        yield box_type, payload, pos + size
+        pos += size
+
+
+def get_apple_creation_date(meta):
+    """Read com.apple.quicktime.creationdate from the bytes of a moov/meta box."""
+    # QuickTime meta boxes start directly with hdlr; ISO ones have 4 bytes version/flags first.
+    start = 0 if meta[4:8] == b'hdlr' else 4
+    f = io.BytesIO(meta)
+    keys = []
+    values = {}
+    for box_type, payload, box_end in iter_boxes(f, start, len(meta)):
+        if box_type == b'keys':
+            count = struct.unpack_from('>I', meta, payload + 4)[0]
+            pos = payload + 8
+            for _ in range(count):
+                size = struct.unpack_from('>I', meta, pos)[0]
+                if size < 8:
+                    break
+                keys.append(meta[pos + 8:pos + size].decode('utf-8', errors='ignore'))
+                pos += size
+        elif box_type == b'ilst':
+            for item_type, item_payload, item_end in iter_boxes(f, payload, box_end):
+                index = struct.unpack('>I', item_type)[0]  # 1-based index into keys
+                for data_type, data_payload, data_end in iter_boxes(f, item_payload, item_end):
+                    if data_type == b'data':
+                        # Skip 4 bytes type indicator + 4 bytes locale
+                        values[index] = meta[data_payload + 8:data_end]
+    for index, value in values.items():
+        if 0 < index <= len(keys) and keys[index - 1] == APPLE_CREATION_KEY:
+            return parse_date(value.decode('utf-8', errors='ignore'))
+    return None
+
+
+def get_video_date(file_path):
+    """Extracts the recording date ("Media created") from MP4/MOV metadata.
+
+    Prefers Apple's creationdate (local time of recording) over the mvhd
+    creation time, which is stored in UTC and converted to this computer's
+    local time zone.
+    """
+    try:
+        with open(file_path, 'rb') as f:
+            file_end = os.fstat(f.fileno()).st_size
+            moov = next(((p, e) for t, p, e in iter_boxes(f, 0, file_end) if t == b'moov'), None)
+            if not moov:
+                return None
+            mvhd_date = None
+            metas = []
+            for box_type, payload, box_end in iter_boxes(f, *moov):
+                if box_type == b'meta':  # iPhone: moov/meta
+                    metas.append((payload, box_end))
+                elif box_type == b'udta':  # other writers: moov/udta/meta
+                    metas += [(p, e) for t, p, e in iter_boxes(f, payload, box_end) if t == b'meta']
+                elif box_type == b'mvhd':
+                    f.seek(payload)
+                    data = f.read(12)
+                    if data[0] == 1:
+                        seconds = struct.unpack_from('>Q', data, 4)[0]
+                    else:
+                        seconds = struct.unpack_from('>I', data, 4)[0]
+                    created = QUICKTIME_EPOCH + datetime.timedelta(seconds=seconds)
+                    # 0 (= 1904) means the camera did not set it
+                    if created.year >= 1970:
+                        mvhd_date = created.astimezone().replace(tzinfo=None)
+            for payload, box_end in metas:
+                if box_end - payload < 16 * 1024 * 1024:
+                    f.seek(payload)
+                    apple_date = get_apple_creation_date(f.read(box_end - payload))
+                    if apple_date:
+                        return apple_date
+            return mvhd_date
+    except Exception:
+        return None
+
 
 def get_sidecar_date(media_file_path):
     """Searches for dates in .xmp or .aae sidecar files."""
@@ -173,6 +277,10 @@ def build_plan(directory):
                 exif_d = get_exif_date(path)
                 if exif_d:
                     dates["EXIF Date"] = exif_d
+            else:
+                video_d = get_video_date(path)
+                if video_d:
+                    dates["Media Created"] = video_d
             sidecar_d = get_sidecar_date(path)
             if sidecar_d:
                 dates["Sidecar Date"] = sidecar_d
@@ -243,7 +351,7 @@ def main():
     if len(sys.argv) > 1:
         target_dir = sys.argv[1]
     else:
-        print("Usage: python date_analyzer.py <directory>")
+        print("Usage: python mdr.py <directory>")
         sys.exit(1)
     print("Target dir: "+target_dir)
     rows, renames, orphans = build_plan(target_dir)
