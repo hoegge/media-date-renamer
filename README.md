@@ -58,6 +58,11 @@ Run the script against the directory you want to clean up:
 ```bash
 python mdr.py "C:\path\to\photos"
 ```
+or with uv:
+
+```
+uv run mdr.py "C:\path\to\photos"
+```
 
 Example:
 
