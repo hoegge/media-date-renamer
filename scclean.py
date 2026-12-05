@@ -1,5 +1,11 @@
-"""Find sidecar files (.xmp, .aae) with no matching image/video and move them
-to an "orphaned_sidecars" subfolder of the target directory after confirmation.
+"""Move sidecar files (.xmp, .aae) out of the media folders after confirmation:
+
+- sidecars with no matching image/video go to an "orphaned_sidecars" subfolder
+- sidecars that do belong to an image/video go to a "sidecars" subfolder
+
+Both subfolders are created in the target directory and keep the relative
+folder path of each file. Afterwards only media files are left in the
+original folders.
 
 Matching uses the same rules as mdr.py, so a sidecar that
 mdr would rename along with its media is never treated as orphaned.
@@ -17,14 +23,17 @@ from mdr import (
 )
 
 ORPHAN_DIR_NAME = "orphaned_sidecars"
+SIDECAR_DIR_NAME = "sidecars"
+SKIP_DIRS = {ORPHAN_DIR_NAME, SIDECAR_DIR_NAME}
 
 
-def find_orphans(directory):
-    """Return sidecars whose folder has no matching image or video."""
+def find_sidecars(directory):
+    """Return (orphans, matched): sidecars without and with a matching image or video."""
     orphans = []
+    matched = []
     for root, dirs, files in os.walk(directory):
         # Don't rescan sidecars that were already moved aside.
-        dirs[:] = [d for d in dirs if d != ORPHAN_DIR_NAME]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         media_keys = set()
         sidecars = []
         for filename in files:
@@ -35,17 +44,20 @@ def find_orphans(directory):
             elif ext in IMAGE_EXTS or ext in VIDEO_EXTS:
                 media_keys.add(media_key(path))
         for sidecar in sidecars:
-            if sidecar_media_key(sidecar, media_keys) not in media_keys:
+            if sidecar_media_key(sidecar, media_keys) in media_keys:
+                matched.append(sidecar)
+            else:
                 orphans.append(sidecar)
     orphans.sort(key=lambda p: str(p).casefold())
-    return orphans
+    matched.sort(key=lambda p: str(p).casefold())
+    return orphans, matched
 
 
-def build_moves(directory, orphans):
-    """Map each orphan into orphaned_sidecars/, keeping its relative folder path
+def build_moves(directory, paths, dir_name):
+    """Map each file into <directory>/<dir_name>/, keeping its relative folder path
     so files with the same name from different folders don't collide."""
-    target_root = Path(directory) / ORPHAN_DIR_NAME
-    return [(path, target_root / path.relative_to(directory)) for path in orphans]
+    target_root = Path(directory) / dir_name
+    return [(path, target_root / path.relative_to(directory)) for path in paths]
 
 
 def validate_moves(moves):
@@ -79,6 +91,15 @@ def execute_moves(moves):
         raise
 
 
+def print_moves(title, moves, target_dir):
+    if not moves:
+        return
+    print(f"\n{title}:")
+    print("-" * 80)
+    for source, _ in moves:
+        print(source.relative_to(target_dir))
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: python scclean.py <directory>")
@@ -89,17 +110,19 @@ def main():
         sys.exit(1)
     print(f"Target dir: {target_dir}")
 
-    orphans = find_orphans(target_dir)
-    if not orphans:
-        print("No orphaned sidecar files found.")
+    orphans, matched = find_sidecars(target_dir)
+    if not orphans and not matched:
+        print("No sidecar files found.")
         return
 
-    moves = build_moves(target_dir, orphans)
-    print(f"\nOrphaned sidecars (no matching image or video):")
-    print("-" * 80)
-    for source, _ in moves:
-        print(source.relative_to(target_dir))
+    orphan_moves = build_moves(target_dir, orphans, ORPHAN_DIR_NAME)
+    matched_moves = build_moves(target_dir, matched, SIDECAR_DIR_NAME)
+    print_moves(f'Orphaned sidecars (no matching image or video) -> "{ORPHAN_DIR_NAME}"',
+                orphan_moves, target_dir)
+    print_moves(f'Sidecars with matching image or video -> "{SIDECAR_DIR_NAME}"',
+                matched_moves, target_dir)
 
+    moves = orphan_moves + matched_moves
     errors = validate_moves(moves)
     if errors:
         print("\nMoving blocked:")
@@ -107,8 +130,11 @@ def main():
             print(error)
         return
 
-    print(f"\n{len(moves)} orphaned sidecar files found.")
-    answer = input(f'Move them to "{target_dir / ORPHAN_DIR_NAME}"? Type yes to confirm: ')
+    print(f"\n{len(orphan_moves)} orphaned sidecars to "
+          f'"{target_dir / ORPHAN_DIR_NAME}"')
+    print(f"{len(matched_moves)} matched sidecars to "
+          f'"{target_dir / SIDECAR_DIR_NAME}"')
+    answer = input("Move them? Type yes to confirm: ")
     if answer.strip().lower() != 'yes':
         print("No files moved.")
         return

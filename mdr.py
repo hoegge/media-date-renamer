@@ -2,10 +2,13 @@ import io
 import os
 import re
 import datetime
+import statistics
 import struct
 import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+import yaml
 
 # Ensure stdout uses UTF-8 for filenames with special characters
 if sys.stdout.encoding != 'utf-8':
@@ -67,34 +70,53 @@ def get_os_dates(file_path):
         "Modification Date": datetime.datetime.fromtimestamp(stat.st_mtime)
     }
 
-def get_exif_date(file_path):
-    """Extracts the oldest available photo date from EXIF metadata."""
+EXIF_DATE_TAGS = {
+    36867: "exif_datetime_original",   # "Date taken" in Windows
+    36868: "exif_datetime_digitized",
+    306: "exif_datetime",              # last changed
+}
+
+
+def exif_text(value):
+    if isinstance(value, bytes):
+        value = value.decode('utf-8', errors='ignore')
+    return value.strip('\x00 ') if isinstance(value, str) else None
+
+
+def get_exif_info(file_path):
+    """Returns ({tag name: datetime}, camera name or None) from EXIF metadata."""
+    dates = {}
+    camera = None
     if not PILLOW_AVAILABLE:
-        return None
-    
+        return dates, camera
     try:
         with open(file_path, 'rb') as f:
             with Image.open(f) as img:
                 exif = img.getexif()
                 if not exif:
-                    return None
+                    return dates, camera
                 # DateTimeOriginal and DateTimeDigitized normally live in the
                 # Exif IFD rather than the top-level image tags.
                 exif_ifd = exif.get_ifd(34665)
-                values = [exif_ifd.get(tag) or exif.get(tag)
-                          for tag in (36867, 36868, 306)]
-                dates = []
-                for value in values:
-                    if isinstance(value, bytes):
-                        value = value.decode('utf-8', errors='ignore')
-                    if isinstance(value, str):
-                        parsed = parse_date(value)
-                        if parsed:
-                            dates.append(parsed)
-                return min(dates) if dates else None
+                for tag, name in EXIF_DATE_TAGS.items():
+                    value = exif_text(exif_ifd.get(tag) or exif.get(tag))
+                    parsed = parse_date(value) if value else None
+                    if parsed:
+                        dates[name] = parsed
+                make, model = exif_text(exif.get(271)), exif_text(exif.get(272))
+                # Models often repeat the make ("Canon" + "Canon PowerShot S95")
+                if model and make and not model.lower().startswith(make.lower()):
+                    model = f"{make} {model}"
+                camera = model or make or None
     except Exception:
         pass
-    return None
+    return dates, camera
+
+
+def get_exif_date(file_path):
+    """Extracts the oldest available photo date from EXIF metadata."""
+    dates, _ = get_exif_info(file_path)
+    return min(dates.values()) if dates else None
 
 QUICKTIME_EPOCH = datetime.datetime(1904, 1, 1, tzinfo=datetime.timezone.utc)
 APPLE_CREATION_KEY = 'com.apple.quicktime.creationdate'
@@ -161,13 +183,19 @@ def get_video_date(file_path):
     creation time, which is stored in UTC and converted to this computer's
     local time zone.
     """
+    dates = get_video_dates(file_path)
+    return dates.get("apple_creationdate") or dates.get("mvhd_creation_time")
+
+
+def get_video_dates(file_path):
+    """Returns {"apple_creationdate": ..., "mvhd_creation_time": ...} (where found)."""
+    dates = {}
     try:
         with open(file_path, 'rb') as f:
             file_end = os.fstat(f.fileno()).st_size
             moov = next(((p, e) for t, p, e in iter_boxes(f, 0, file_end) if t == b'moov'), None)
             if not moov:
-                return None
-            mvhd_date = None
+                return dates
             metas = []
             for box_type, payload, box_end in iter_boxes(f, *moov):
                 if box_type == b'meta':  # iPhone: moov/meta
@@ -184,16 +212,17 @@ def get_video_date(file_path):
                     created = QUICKTIME_EPOCH + datetime.timedelta(seconds=seconds)
                     # 0 (= 1904) means the camera did not set it
                     if created.year >= 1970:
-                        mvhd_date = created.astimezone().replace(tzinfo=None)
+                        dates["mvhd_creation_time"] = created.astimezone().replace(tzinfo=None)
             for payload, box_end in metas:
                 if box_end - payload < 16 * 1024 * 1024:
                     f.seek(payload)
                     apple_date = get_apple_creation_date(f.read(box_end - payload))
                     if apple_date:
-                        return apple_date
-            return mvhd_date
+                        dates["apple_creationdate"] = apple_date
+                        break
     except Exception:
-        return None
+        pass
+    return dates
 
 
 def get_sidecar_date(media_file_path):
@@ -255,8 +284,114 @@ def sidecar_media_key(sidecar, media_keys):
     return key
 
 
+# --- Suspicious-date checks -------------------------------------------------
+
+SUSPICIOUS_BEFORE = datetime.datetime(1995, 1, 1)  # before consumer digital cameras
+TOLERANCE = datetime.timedelta(days=1)             # time zones, FAT rounding etc.
+OUTLIER_MIN_FILES = 5                              # folders smaller than this are not checked
+OUTLIER_MIN_MARGIN = datetime.timedelta(days=30)
+
+# The date that best describes the capture, in order of preference
+CAPTURE_KEYS = ("exif_datetime_original", "exif_datetime_digitized",
+                "apple_creationdate", "mvhd_creation_time", "exif_datetime")
+
+
+def fmt(date):
+    return f"{date:%Y-%m-%d %H:%M:%S}"
+
+
+def collect_dates(path, ext):
+    """Return ({name: datetime} of every date found for a media file, camera name)."""
+    os_dates = get_os_dates(path)
+    found = {"os_creation": os_dates["Creation Date"],
+             "os_modification": os_dates["Modification Date"]}
+    camera = None
+    if ext in IMAGE_EXTS:
+        exif_dates, camera = get_exif_info(path)
+        found.update(exif_dates)
+    else:
+        found.update(get_video_dates(path))
+    sidecar_d = get_sidecar_date(path)
+    if sidecar_d:
+        found["sidecar"] = sidecar_d
+    return found, camera
+
+
+def candidate_dates(found):
+    """Dates competing in the earliest-date rule, keyed by source label."""
+    candidates = {"Creation Date": found["os_creation"],
+                  "Modification Date": found["os_modification"]}
+    exif = [found[name] for name in EXIF_DATE_TAGS.values() if name in found]
+    if exif:
+        candidates["EXIF Date"] = min(exif)
+    media = found.get("apple_creationdate") or found.get("mvhd_creation_time")
+    if media:
+        candidates["Media Created"] = media
+    if "sidecar" in found:
+        candidates["Sidecar Date"] = found["sidecar"]
+    return candidates
+
+
+def file_warnings(found, chosen_date, chosen_source, now):
+    """Return [(code, message)] for dates of one media file that look wrong."""
+    warnings = []
+    embedded = {k: v for k, v in found.items() if not k.startswith("os_")}
+    capture = next(((k, found[k]) for k in CAPTURE_KEYS if k in found), None)
+    if not embedded:
+        warnings.append(("no_metadata_date",
+                         f"No date stored in the file or a sidecar; using OS file date "
+                         f"({chosen_source} {fmt(chosen_date)})"))
+    for key, value in embedded.items():
+        if value < SUSPICIOUS_BEFORE:
+            warnings.append(("too_old", f"{key} {fmt(value)} is before {SUSPICIOUS_BEFORE.year}; "
+                                        f"camera clock probably not set"))
+    for key, value in found.items():
+        if value > now + TOLERANCE:
+            warnings.append(("in_future", f"{key} {fmt(value)} is in the future"))
+    if capture:
+        key, value = capture
+        if value > found["os_creation"] + TOLERANCE:
+            warnings.append(("after_os_creation",
+                             f"{key} {fmt(value)} is later than the OS creation date "
+                             f"{fmt(found['os_creation'])}; camera clock ahead?"))
+        if chosen_date < value - TOLERANCE:
+            days = (value - chosen_date).total_seconds() / 86400
+            warnings.append(("chosen_before_capture",
+                             f"Chosen date ({chosen_source} {fmt(chosen_date)}) is {days:.1f} days "
+                             f"before {key} {fmt(value)}"))
+    # One warning per code, so e.g. several too-old EXIF tags give a single entry
+    merged = {}
+    for code, message in warnings:
+        merged.setdefault(code, []).append(message)
+    return [(code, "; ".join(messages)) for code, messages in merged.items()]
+
+
+def folder_outliers(group_dates):
+    """Return {group id: (q1, q3)} for groups whose date is far from the rest of the folder.
+
+    Uses far-out fences (3 x interquartile range, at least OUTLIER_MIN_MARGIN)."""
+    if len(group_dates) < OUTLIER_MIN_FILES:
+        return {}
+    epoch = datetime.datetime(1970, 1, 1)
+    seconds = sorted((d - epoch).total_seconds() for d in group_dates.values())
+    q1, _, q3 = statistics.quantiles(seconds, n=4)
+    margin = max(3 * (q3 - q1), OUTLIER_MIN_MARGIN.total_seconds())
+    q1_date = epoch + datetime.timedelta(seconds=q1)
+    q3_date = epoch + datetime.timedelta(seconds=q3)
+    return {gid: (q1_date, q3_date) for gid, d in group_dates.items()
+            if not q1 - margin <= (d - epoch).total_seconds() <= q3 + margin}
+
+
+# --- Plan ---------------------------------------------------------------------
+
 def build_plan(directory):
-    """Return sorted preview rows, proposed renames, and unmatched sidecars."""
+    """Return (records, renames).
+
+    records: one dict per media file, matched sidecar and unmatched sidecar, in display
+    order, with all dates found, the chosen date and any warnings.
+    renames: (source, destination) pairs for files whose name changes.
+    """
+    now = datetime.datetime.now()
     groups = {}
     orphan_sidecars = []
     for root, dirs, files in os.walk(directory):
@@ -271,24 +406,13 @@ def build_plan(directory):
             if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
                 continue
 
-            dates = {}
-            dates.update(get_os_dates(path))
-            if ext in IMAGE_EXTS:
-                exif_d = get_exif_date(path)
-                if exif_d:
-                    dates["EXIF Date"] = exif_d
-            else:
-                video_d = get_video_date(path)
-                if video_d:
-                    dates["Media Created"] = video_d
-            sidecar_d = get_sidecar_date(path)
-            if sidecar_d:
-                dates["Sidecar Date"] = sidecar_d
+            found, camera = collect_dates(path, ext)
+            dates = candidate_dates(found)
             source = min(dates, key=dates.get)
             key = media_key(path)
-            group = media_by_stem.setdefault(key, {"media": [], "sidecars": [], "dates": []})
-            group["media"].append(path)
-            group["dates"].append((dates[source], source))
+            group = media_by_stem.setdefault(key, {"media": [], "sidecars": []})
+            group["media"].append({"path": path, "found": found, "camera": camera,
+                                   "file_date": dates[source], "file_source": source})
 
         for sidecar in sidecars:
             key = sidecar_media_key(sidecar, media_by_stem)
@@ -297,22 +421,65 @@ def build_plan(directory):
             else:
                 orphan_sidecars.append(sidecar)
         for key, group in media_by_stem.items():
+            # One timestamp for a shared stem keeps JPG/MOV/sidecar names together.
+            first = min(group["media"], key=lambda m: m["file_date"])
+            group["date"], group["source"] = first["file_date"], first["file_source"]
             groups[(root, key)] = group
 
-    rows = []
+    # Outliers are judged per folder on the dates that end up in the filenames.
+    by_folder = {}
+    for (root, key), group in groups.items():
+        by_folder.setdefault(root, {})[(root, key)] = group["date"]
+    outliers = {}
+    for folder_dates in by_folder.values():
+        outliers.update(folder_outliers(folder_dates))
+
+    records = []
     renames = []
-    for group in groups.values():
-        # One timestamp for a shared stem keeps JPG/MOV/sidecar names together.
-        date, source = min(group["dates"], key=lambda item: item[0])
+    for gid, group in groups.items():
+        date, source = group["date"], group["source"]
         prefix = f"{date:%Y-%m-%d %H_%M_%S} "
-        for path in group["media"] + group["sidecars"]:
+        group_warnings = False
+        for media in group["media"]:
+            warnings = file_warnings(media["found"], date, source, now)
+            if gid in outliers:
+                q1, q3 = outliers[gid]
+                warnings.append(("folder_outlier",
+                                 f"Date {fmt(date)} is far from the other files in this folder "
+                                 f"(the middle half is {fmt(q1)} to {fmt(q3)})"))
+            group_warnings = group_warnings or bool(warnings)
+            media["warnings"] = warnings
+        media_names = [m["path"].name for m in group["media"]]
+        entries = [(m["path"], "media", m) for m in group["media"]]
+        entries += [(p, "sidecar", None) for p in group["sidecars"]]
+        for path, kind, media in entries:
             destination = path.with_name(prefix + without_timestamp(path.name))
-            rows.append((date, path, source if path in group["media"] else "Sidecar", destination.name))
+            if media:
+                warnings = media["warnings"]
+            elif group_warnings:
+                warnings = [("media_suspicious",
+                             f"Shares the date of {', '.join(media_names)}, which has warnings")]
+            else:
+                warnings = []
+            records.append({
+                "path": path, "kind": kind, "group": os.path.join(os.path.abspath(gid[0]), gid[1]),
+                "camera": media["camera"] if media else None,
+                "found": media["found"] if media else {},
+                "file_date": (media["file_source"], media["file_date"]) if media else None,
+                "chosen": (source if media else "Sidecar", date),
+                "chosen_from": source,
+                "destination": destination,
+                "warnings": warnings,
+            })
             if destination != path:
                 renames.append((path, destination))
 
-    rows.sort(key=lambda row: (row[0], str(row[1]).casefold()))
-    return rows, renames, orphan_sidecars
+    records.sort(key=lambda r: (r["chosen"][1], str(r["path"]).casefold()))
+    for path in sorted(orphan_sidecars, key=lambda p: str(p).casefold()):
+        records.append({"path": path, "kind": "unmatched_sidecar", "group": None, "camera": None,
+                        "found": {}, "file_date": None, "chosen": None, "chosen_from": None,
+                        "destination": path, "warnings": []})
+    return records, renames
 
 
 def validate_plan(renames):
@@ -347,45 +514,121 @@ def execute_plan(renames):
         raise
 
 
+# --- Reports ------------------------------------------------------------------
+
+def write_reports(target_dir, records, status, errors, report_dir, started):
+    """Write mdr_<time>.yaml (every file) and mdr_<time>.log (warnings only)."""
+    stamp = f"{started:%Y-%m-%d_%H%M%S}"
+    yaml_path = Path(report_dir) / f"mdr_{stamp}.yaml"
+    log_path = Path(report_dir) / f"mdr_{stamp}.log"
+    renamed = status == "renamed"
+
+    files = []
+    for r in records:
+        entry = {
+            "path": os.path.abspath(r["path"]),
+            "kind": r["kind"],
+            "new_path": os.path.abspath(r["destination"]),
+            "renamed": renamed and r["destination"] != r["path"],
+            "suspicious": bool(r["warnings"]),
+        }
+        if r["group"]:
+            entry["group"] = r["group"]
+        if r["camera"]:
+            entry["camera"] = r["camera"]
+        if r["found"]:
+            entry["dates"] = {k: fmt(v) for k, v in r["found"].items()}
+        if r["file_date"]:
+            entry["earliest_in_file"] = {"source": r["file_date"][0], "timestamp": fmt(r["file_date"][1])}
+        if r["chosen"]:
+            entry["chosen"] = {"source": r["chosen_from"], "timestamp": fmt(r["chosen"][1])}
+        entry["warnings"] = [{"code": c, "message": m} for c, m in r["warnings"]]
+        files.append(entry)
+
+    report = {
+        "run": {
+            "tool": "mdr",
+            "started": fmt(started),
+            "target_dir": os.path.abspath(target_dir),
+            "status": status,
+            "files": len(records),
+            "renames_planned": sum(r["destination"] != r["path"] for r in records),
+            "suspicious_files": sum(bool(r["warnings"]) for r in records),
+            "errors": errors,
+        },
+        "files": files,
+    }
+    with open(yaml_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(report, f, sort_keys=False, allow_unicode=True, width=1000)
+
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write(f"mdr {fmt(started)}  target: {os.path.abspath(target_dir)}  status: {status}\n")
+        for error in errors:
+            f.write(f"ERROR    {error}\n")
+        for r in records:
+            for code, message in r["warnings"]:
+                if code != "media_suspicious":
+                    f.write(f"WARNING  {os.path.abspath(r['path'])}  [{code}] {message}\n")
+    return yaml_path, log_path
+
+
+# --- Command line -------------------------------------------------------------
+
 def main():
     if len(sys.argv) > 1:
         target_dir = sys.argv[1]
     else:
         print("Usage: python mdr.py <directory>")
         sys.exit(1)
-    print("Target dir: "+target_dir)
-    rows, renames, orphans = build_plan(target_dir)
+    started = datetime.datetime.now()
+    print("Target dir: " + target_dir)
+    records, renames = build_plan(target_dir)
     print(f"{'File':<60} | {'Date':<19} | {'Source':<17} | New filename")
     print("-" * 120)
-    for date, path, source, new_name in rows:
+    for r in records:
         try:
-            relative = path.relative_to(target_dir)
+            relative = r["path"].relative_to(target_dir)
         except ValueError:
-            relative = path
-        print(f"{str(relative):<60} | {date:%Y-%m-%d %H:%M:%S} | {source:<17} | {new_name}")
-    for path in sorted(orphans, key=lambda p: str(p).casefold()):
-        try:
-            relative = path.relative_to(target_dir)
-        except ValueError:
-            relative = path
-        print(f"{str(relative):<60} | {'':19} | {'Unmatched sidecar':<17} | (unchanged)")
+            relative = r["path"]
+        if r["chosen"] is None:
+            print(f"{str(relative):<60} | {'':19} | {'Unmatched sidecar':<17} | (unchanged)")
+            continue
+        source, date = r["chosen"]
+        codes = [c for c, _ in r["warnings"] if c != "media_suspicious"]
+        flag = f"  ! {', '.join(codes)}" if codes else ""
+        print(f"{str(relative):<60} | {fmt(date)} | {source:<17} | {r['destination'].name}{flag}")
 
+    suspicious = sum(1 for r in records if r["kind"] == "media" and r["warnings"])
+    orphans = sum(1 for r in records if r["kind"] == "unmatched_sidecar")
     errors = validate_plan(renames)
+
+    def finish(status):
+        yaml_path, log_path = write_reports(target_dir, records, status, errors, target_dir, started)
+        print(f"\nReport:   {yaml_path}\nWarnings: {log_path}")
+
     if errors:
         print("\nRenaming blocked:")
         for error in errors:
             print(error)
+        finish("blocked")
         return
-    print(f"\n{len(renames)} files to rename; {len(orphans)} unmatched sidecars left unchanged.")
+    print(f"\n{len(renames)} files to rename; {orphans} unmatched sidecars left unchanged.")
+    if suspicious:
+        print(f"{suspicious} media files have suspicious dates (marked with !).")
     if input("Rename these files? Type yes to confirm: ").strip().lower() != 'yes':
         print("No files renamed.")
+        finish("not_renamed")
         return
     try:
         execute_plan(renames)
     except OSError as error:
-        print(f"Renaming failed: {error}")
+        print(f"Renaming failed (completed renames were rolled back): {error}")
+        errors.append(f"Renaming failed: {error}")
+        finish("failed_rolled_back")
         return
     print(f"Renamed {len(renames)} files.")
+    finish("renamed")
+
 
 if __name__ == "__main__":
     main()

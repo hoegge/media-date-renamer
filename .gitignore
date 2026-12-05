@@ -41,3 +41,7 @@ wheels/
 # Metadata sidecars
 *.[xX][mM][pP]
 *.[aA][aA][eE]
+
+# mdr reports
+mdr_*.yaml
+mdr_*.log
