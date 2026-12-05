@@ -45,3 +45,6 @@ wheels/
 # mdr reports
 mdr_*.yaml
 mdr_*.log
+
+# PyInstaller
+*.spec
