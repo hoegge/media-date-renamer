@@ -514,14 +514,47 @@ def execute_plan(renames):
         raise
 
 
+def set_modification_dates(records):
+    """Set the OS modification date of each renamed media file and sidecar to its
+    chosen date, so files sort by date in file managers. The access date is kept.
+
+    Returns (set, skipped) lists of records. Dates the OS can't store (before
+    1970 on Windows) are skipped. On failure, dates already changed are restored."""
+    done = []
+    skipped = []
+    try:
+        for r in records:
+            if r["chosen"] is None:  # unmatched sidecar: left untouched
+                continue
+            try:
+                new_ns = int(r["chosen"][1].timestamp()) * 1_000_000_000
+            except (OSError, OverflowError, ValueError):
+                skipped.append(r)
+                continue
+            path = r["destination"]
+            stat = path.stat()
+            if stat.st_mtime_ns == new_ns:
+                continue
+            os.utime(path, ns=(stat.st_atime_ns, new_ns))
+            done.append((r, stat))
+    except OSError:
+        for r, stat in reversed(done):
+            os.utime(r["destination"], ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        raise
+    return [r for r, _ in done], skipped
+
+
 # --- Reports ------------------------------------------------------------------
 
-def write_reports(target_dir, records, status, errors, report_dir, started):
-    """Write mdr_<time>.yaml (every file) and mdr_<time>.log (warnings only)."""
+def write_reports(target_dir, records, status, errors, report_dir, started, mtime_set=()):
+    """Write mdr_<time>.yaml (every file) and mdr_<time>.log (warnings only).
+
+    mtime_set: records whose OS modification date was set to the chosen date."""
     stamp = f"{started:%Y-%m-%d_%H%M%S}"
     yaml_path = Path(report_dir) / f"mdr_{stamp}.yaml"
     log_path = Path(report_dir) / f"mdr_{stamp}.log"
     renamed = status == "renamed"
+    mtime_set_ids = {id(r) for r in mtime_set}
 
     files = []
     for r in records:
@@ -530,6 +563,7 @@ def write_reports(target_dir, records, status, errors, report_dir, started):
             "kind": r["kind"],
             "new_path": os.path.abspath(r["destination"]),
             "renamed": renamed and r["destination"] != r["path"],
+            "modification_date_set": id(r) in mtime_set_ids,
             "suspicious": bool(r["warnings"]),
         }
         if r["group"]:
@@ -553,6 +587,7 @@ def write_reports(target_dir, records, status, errors, report_dir, started):
             "status": status,
             "files": len(records),
             "renames_planned": sum(r["destination"] != r["path"] for r in records),
+            "modification_dates_set": len(mtime_set_ids),
             "suspicious_files": sum(bool(r["warnings"]) for r in records),
             "errors": errors,
         },
@@ -602,8 +637,9 @@ def main():
     orphans = sum(1 for r in records if r["kind"] == "unmatched_sidecar")
     errors = validate_plan(renames)
 
-    def finish(status):
-        yaml_path, log_path = write_reports(target_dir, records, status, errors, target_dir, started)
+    def finish(status, mtime_set=()):
+        yaml_path, log_path = write_reports(target_dir, records, status, errors, target_dir,
+                                            started, mtime_set)
         print(f"\nReport:   {yaml_path}\nWarnings: {log_path}")
 
     if errors:
@@ -619,6 +655,8 @@ def main():
         print("No files renamed.")
         finish("not_renamed")
         return
+    set_mtimes = input("Also set each file's modification date to the date in its new name? "
+                       "Type yes to confirm: ").strip().lower() == 'yes'
     try:
         execute_plan(renames)
     except OSError as error:
@@ -627,7 +665,22 @@ def main():
         finish("failed_rolled_back")
         return
     print(f"Renamed {len(renames)} files.")
-    finish("renamed")
+    mtime_set = []
+    if set_mtimes:
+        try:
+            mtime_set, skipped = set_modification_dates(records)
+            print(f"Set the modification date of {len(mtime_set)} files.")
+            for r in skipped:
+                message = f"Modification date not set for {r['destination']}: " \
+                          f"{fmt(r['chosen'][1])} can't be stored as a file date"
+                print(message)
+                errors.append(message)
+        except OSError as error:
+            print(f"Setting modification dates failed (changed dates were restored): {error}")
+            errors.append(f"Setting modification dates failed: {error}")
+    else:
+        print("Modification dates left unchanged.")
+    finish("renamed", mtime_set)
 
 
 if __name__ == "__main__":

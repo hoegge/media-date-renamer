@@ -75,6 +75,14 @@ Rename these files? Type yes to confirm:
 
 Type `yes` to apply the renames. Anything else leaves the files unchanged.
 
+If you typed `yes`, it asks one more question before renaming:
+
+```text
+Also set each file's modification date to the date in its new name? Type yes to confirm:
+```
+
+Type `yes` to also set the OS modification date of each renamed media file and its sidecars to the chosen date, so file managers that sort by date show them in capture order. The access date is kept and unmatched sidecars are left alone. Anything else, including just Enter, leaves the modification dates unchanged. Dates before 1970 can't be stored as a file date on Windows; those files are skipped and listed in the report.
+
 ## Suspicious dates and reports
 
 A wrong camera clock can't be detected for certain, because the camera writes the EXIF date and the file date from the same clock. `mdr.py` flags dates that look wrong. Flagged files are marked with `!` and the warning codes in the preview:
@@ -95,6 +103,7 @@ Every run writes two files to the top of the processed folder, whether or not yo
 - `mdr_<date>_<time>.yaml`: one entry per file, for scripts or an agent to do cleanup afterwards. Each entry has:
   - `path` and `new_path`
   - `renamed`
+  - `modification_date_set`: whether the OS modification date was changed to the chosen date
   - `suspicious` (true/false)
   - `group`: files sharing a name, such as a JPG and its sidecars
   - `camera` (EXIF make and model)
@@ -152,7 +161,9 @@ File                                                       | Date               
 3 files to rename; 0 unmatched sidecars left unchanged.
 1 media files have suspicious dates (marked with !).
 Rename these files? Type yes to confirm: yes
+Also set each file's modification date to the date in its new name? Type yes to confirm: yes
 Renamed 3 files.
+Set the modification date of 3 files.
 
 Report:   D:\Family\Vacations\mdr_2026-12-05_130102.yaml
 Warnings: D:\Family\Vacations\mdr_2026-12-05_130102.log
